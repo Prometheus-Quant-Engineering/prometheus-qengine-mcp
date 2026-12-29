@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prometheus-qengine-mcp"
+version = "2.0.0"
+authors = [
+  { name="Prometheus Quant Engineering", email="dev@prometheusquantengine.com" },
+]
+description = "Official Model Context Protocol (MCP) server for Prometheus Quant Engine v2.0 (C++20/AVX2 Monte Carlo: GBM, Heston/Bates, Multi-Asset Autocallables & /batch)"
+readme = "README.md"
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "mcp>=2.0.0,<3.0.0",
+    "prometheus-qengine>=2.0.0,<3.0.0",
+]
+
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+]
+
+[project.scripts]
+prometheus-qengine-mcp = "prometheus_qengine_mcp.server:main"
+
+[project.urls]
+"Homepage" = "https://prometheusquantengine.com"
+"Documentation" = "https://prometheusquantengine.com/web-docs"
+"Source" = "https://github.com/Prometheus-Quant-Engineering/prometheus-qengine-mcp"
+
+[tool.setuptools.packages.find]
+include = ["prometheus_qengine_mcp*"]
+exclude = ["tests*"]

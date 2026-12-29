@@ -60,7 +60,7 @@ prometheus-qengine-mcp
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `PROMETHEUS_API_KEY` | `pmt_live_public_colab_demo` | Private `X-API-Key` from Dashboard -> Account Settings. |
-| `PROMETHEUS_BASE_URL` | `https://api.prometheusquantengine.com/api/v1` | Override for local Docker testing (`http://127.0.0.1:8000/api/v1`). |
+| `PROMETHEUS_BASE_URL` | `https://api.prometheusquantengine.com/api/v1` | Optional API endpoint override (e.g. dedicated VPC or on-premise deployments). |
 | `PROMETHEUS_MAX_COST_CR_PER_CALL` | `5.0` | Local safety ceiling in Credits per tool call (`0` disables cap). |
 | `PROMETHEUS_MAX_WAIT_SECONDS` | `180` | Max seconds to poll async Fargate Spot jobs before returning recoverable `task_id`. |
 

@@ -1,8 +1,10 @@
 """
-Prometheus Quant Engine v2.0 — Official Model Context Protocol (MCP) Server.
+Prometheus Quant Engine v2.1 — Official Model Context Protocol (MCP) Server.
 
-Exposes bare-metal C++20/AVX2 Monte Carlo pricing (GBM, Heston QE-M / Bates,
-Multi-Asset Cholesky & Phoenix Autocallables, atomic /batch) and local OPS_eff
+Exposes bare-metal C++20/AVX2 Monte Carlo derivatives pricing (GBM, Heston QE-M / Bates,
+Multi-Asset Cholesky & Desk-Grade Phoenix Autocallables, atomic /batch), multi-asset
+Portfolio VaR/CVaR (Gaussian & Student-t Copula, Euler Component Risk, Stress Testing),
+Heston/Bates inverse surface calibration (COS + Multi-Start LM), and local OPS_eff
 cost estimation to Claude Desktop, Cursor, Windsurf, and autonomous quant agents.
 """
 
@@ -10,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Union
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import ValidationError
@@ -23,8 +25,13 @@ from prometheus_qengine import (
     BarrierOption,
     BarrierType,
     BatchSimulationRequest,
+    CalibrationQuote,
+    CalibrationTarget,
+    DEMO_ALLOWED_SIMULATION_TYPES,
+    DEMO_MAX_OPS_EFF,
     EngineComputationError,
     EuropeanOption,
+    HestonCalibrationRequest,
     HestonOption,
     HestonPayoffType,
     IdempotencyConflictError,
@@ -38,30 +45,34 @@ from prometheus_qengine import (
     OptionType,
     PermissionDeniedError,
     PollingTimeoutError,
+    PortfolioRiskRequest,
     PrometheusClient,
     PrometheusError,
     RateLimitError,
+    RiskDistribution,
+    StressScenario,
     SYNC_THRESHOLD_OPS_EFF,
     build_equicorrelation_matrix,
 )
-
 from prometheus_qengine.models import SimulationPayload
 
 DEMO_API_KEY = "pmt_live_public_colab_demo"
 DEFAULT_BASE_URL = "https://api.prometheusquantengine.com/api/v1"
-DEFAULT_MAX_COST_CR = 5.0
+DEFAULT_MAX_COST_CR = 2.0
+
+ParsedRequest = Union[SimulationPayload, PortfolioRiskRequest, HestonCalibrationRequest]
 
 mcp = MCPServer(
     "prometheus-quant-engine",
     instructions=(
-        "Cloud numerical computation server for Prometheus Quant Engine v2.0 "
-        "(C++20/AVX2/OpenMP Monte Carlo). Always call `estimate_compute_cost` first "
-        "for heavy matrices or multi-asset Cross-Gamma workloads before dispatching "
-        "billable computations. Outputs are stochastic numerical approximations, "
-        "not financial or investment advice."
+        "Cloud numerical computation server for Prometheus Quant Engine v2.1 "
+        "(C++20/AVX2/OpenMP Monte Carlo pricing, portfolio risk VaR/CVaR, and Heston/Bates "
+        "surface calibration). Always call `estimate_compute_cost` first for heavy matrices, "
+        "multi-asset Cross-Gamma workloads, 100D risk runs, or calibrations before dispatching "
+        "billable computations. Outputs are stochastic numerical approximations, not financial "
+        "or investment advice."
     ),
 )
-
 
 
 # ==============================================================================
@@ -116,19 +127,38 @@ def _make_client() -> tuple[PrometheusClient, bool]:
     return client, is_demo
 
 
-def _check_spend_guardrail(ops_eff: int, cost_cr: float, is_demo: bool) -> Optional[dict[str, Any]]:
-    if is_demo and ops_eff > 1_000_000:
-        return {
-            "ok": False,
-            "error_type": "DemoLimitExceeded",
-            "message": (
-                f"Public demo key is capped at 1,000,000 OPS_eff (requested: {ops_eff:,} OPS_eff)."
-            ),
-            "hint": (
-                "Reduce n_simulations/m_steps, or set PROMETHEUS_API_KEY to a private key "
-                "(claim 5.00 free Cr = 500M OPS_eff at https://prometheusquantengine.com)."
-            ),
-        }
+def _check_spend_guardrail(
+    ops_eff: int,
+    cost_cr: float,
+    is_demo: bool,
+    simulation_type: str = "",
+) -> Optional[dict[str, Any]]:
+    if is_demo:
+        if simulation_type and simulation_type not in DEMO_ALLOWED_SIMULATION_TYPES:
+            return {
+                "ok": False,
+                "error_type": "PermissionDeniedError",
+                "message": (
+                    f"Public demo key only supports 1D GBM simulations {DEMO_ALLOWED_SIMULATION_TYPES} "
+                    f"(requested: '{simulation_type}')."
+                ),
+                "hint": (
+                    "Set PROMETHEUS_API_KEY to a private key (claim 1.00 Free Cr = 100M OPS_eff "
+                    "at https://prometheusquantengine.com)."
+                ),
+            }
+        if ops_eff > DEMO_MAX_OPS_EFF:
+            return {
+                "ok": False,
+                "error_type": "DemoLimitExceeded",
+                "message": (
+                    f"Public demo key is capped at {DEMO_MAX_OPS_EFF:,} OPS_eff (requested: {ops_eff:,} OPS_eff)."
+                ),
+                "hint": (
+                    "Reduce n_simulations/m_steps, or set PROMETHEUS_API_KEY to a private key "
+                    "(claim 1.00 Free Cr = 100M OPS_eff at https://prometheusquantengine.com)."
+                ),
+            }
 
     cap = _get_max_cost_cap_cr()
     if not is_demo and cap is not None and cost_cr > cap:
@@ -201,8 +231,8 @@ def _format_error(exc: Exception) -> dict[str, Any]:
     return {"ok": False, "error_type": type(exc).__name__, "message": str(exc)}
 
 
-def _parse_payload_dict(item: dict[str, Any]) -> SimulationPayload:
-    """Validates a raw dict into a typed v2.0 SDK option model (including Cholesky PSD & OPS_eff cap)."""
+def _parse_payload_dict(item: dict[str, Any]) -> ParsedRequest:
+    """Validates a raw dict into a typed v2.1 SDK request model (including Cholesky PSD & OPS_eff cap)."""
     data = dict(item)
     sim_type = str(data.get("simulation_type", "")).strip()
 
@@ -224,10 +254,20 @@ def _parse_payload_dict(item: dict[str, Any]) -> SimulationPayload:
         if str(data.get("payoff_type", "")).strip() == "Autocallable":
             return AutocallableOption.model_validate(data)
         return MultiAssetOption.model_validate(data)
+    if sim_type == "PortfolioRisk":
+        if "corr_matrix" not in data and "equicorrelation_rho" in data:
+            rho = float(data.pop("equicorrelation_rho"))
+            pos = data.get("positions") or []
+            data["corr_matrix"] = build_equicorrelation_matrix(len(pos), rho, max_assets=100)
+        else:
+            data.pop("equicorrelation_rho", None)
+        return PortfolioRiskRequest.model_validate(data)
+    if sim_type == "Calibration":
+        return HestonCalibrationRequest.model_validate(data)
 
     raise ValueError(
         f"Unsupported simulation_type '{sim_type}'. "
-        "Expected one of: 'European', 'Asian', 'Barrier', 'Heston', 'MultiAsset'."
+        "Expected one of: 'European', 'Asian', 'Barrier', 'Heston', 'MultiAsset', 'PortfolioRisk', 'Calibration'."
     )
 
 
@@ -250,16 +290,18 @@ def _format_simulation_result(res: Any, client: PrometheusClient, is_demo: bool)
 def get_pricing_specification() -> str:
     """Returns canonical OPS_eff metering formulas, model weights, caps, and rate limits."""
     return (
-        "Prometheus Quant Engine v2.0 — Compute Metering & Limits\n"
-        f"- Unit: 1.000000 Cr = {int(OPS_EFF_PER_CREDIT):,} OPS_eff\n"
+        "Prometheus Quant Engine v2.1 — Compute Metering & Limits\n"
+        f"- Unit: 1.000000 Cr = {int(OPS_EFF_PER_CREDIT):,} OPS_eff (Free Seed: 1.00 Cr = 100M OPS_eff)\n"
         f"- Sync API Control Plane: <= {SYNC_THRESHOLD_OPS_EFF:,} OPS_eff\n"
         f"- Async AWS SQS / Fargate Spot Data Plane: > {SYNC_THRESHOLD_OPS_EFF:,} OPS_eff\n"
         f"- Hard Cap per Single or /batch Request: {MAX_OPS_EFF_PER_REQUEST:,} OPS_eff (20.00 Cr)\n"
-        "- Public Demo Key Cap: 1,000,000 OPS_eff (POST /simulations only; /batch blocked)\n"
-        "- Formula: OPS_eff = ceil(N * M * d_eff(d) * w_model * w_greeks)\n"
+        f"- Public Demo Key Cap: {DEMO_MAX_OPS_EFF:,} OPS_eff (strictly European/Asian GBM; 3 req/min per IP)\n"
+        "- Pricing Formula: OPS_eff = ceil(N * M * d_eff(d) * w_model * w_greeks)\n"
         "  * d_eff(d) = d * (1 + 0.05 * (d - 1))\n"
-        "  * w_model: GBM/MultiAsset=1.0, Barrier Continuous=1.3, Heston QE-M=3.5, Bates Jumps=4.5\n"
+        "  * w_model: GBM/MultiAsset/Gaussian Risk=1.0, Barrier Continuous=1.3, StudentT Risk=1.4, Heston=3.5, Bates=4.5\n"
         "  * w_greeks (MultiAsset): PriceOnly=1.0, FirstOrderAndDiag=1.5, FullCrossGamma=1.0 + 0.25*d\n"
+        "  * w_greeks (PortfolioRisk): (1.25 if compute_component_risk else 1.0) + 0.5 * len(stress_scenarios)\n"
+        "- Calibration Formula: OPS_eff = max(5,000,000, ceil(N_quotes * N_starts * 25,000 * w_cal)) (w_cal=1.0 Heston, 1.5 Bates)\n"
         "- Rate Limits: Standard 10 req/min (3 heavy/min >50M); Premium 100 req/min (15 heavy/min >50M)\n"
         "- Disclaimer: Cloud numerical computation software; not investment or financial advice.\n"
     )
@@ -275,17 +317,17 @@ def estimate_compute_cost(payload: dict[str, Any]) -> dict[str, Any]:
     """
     Offline zero-cost pre-flight validator and OPS_eff cost estimator.
 
-    Validates all parameters (including Cholesky PSD correlation matrices, barrier bounds,
-    Feller condition for Heston/Bates, and the 2B OPS_eff cap) without hitting the network.
-    Accepts either a single simulation dict (with `simulation_type`) or a batch dict
-    `{"items": [...]}`.
+    Validates all parameters (including Cholesky PSD correlation matrices up to 100D, barrier bounds,
+    Feller condition for Heston/Bates, calibration quote counts, and the 2B OPS_eff cap) without
+    hitting the network. Accepts either a single request dict (with `simulation_type`) or a batch
+    dict `{"items": [...]}`.
     """
     try:
         _, is_demo = _get_api_key()
         if "items" in payload:
             parsed_items = [_parse_payload_dict(item) for item in payload["items"]]
             batch = BatchSimulationRequest(
-                items=parsed_items,
+                items=parsed_items,  # type: ignore[arg-type]
                 batch_label=payload.get("batch_label"),
             )
             ops_eff = batch.estimate_ops_eff()
@@ -311,7 +353,11 @@ def estimate_compute_cost(payload: dict[str, Any]) -> dict[str, Any]:
             "ops_eff": ops_eff,
             "estimated_credits_cost": cost_cr,
             "execution_plane": "SYNC_API" if ops_eff <= SYNC_THRESHOLD_OPS_EFF else "ASYNC_FARGATE_SPOT",
-            "allowed_with_current_key": (ops_eff <= 1_000_000) if is_demo else True,
+            "allowed_with_current_key": (
+                (opt.simulation_type.value in DEMO_ALLOWED_SIMULATION_TYPES and ops_eff <= DEMO_MAX_OPS_EFF)
+                if is_demo
+                else True
+            ),
             "spend_guardrail_cr": _get_max_cost_cap_cr(),
         }
         if isinstance(opt, HestonOption):
@@ -320,6 +366,13 @@ def estimate_compute_cost(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(opt, MultiAssetOption):
             out["cholesky_psd_valid"] = True
             out["num_assets"] = len(opt.s_0)
+        if isinstance(opt, PortfolioRiskRequest):
+            out["cholesky_psd_valid"] = True
+            out["num_assets"] = len(opt.positions)
+            out["distribution"] = opt.distribution.value
+        if isinstance(opt, HestonCalibrationRequest):
+            out["model_type"] = "Bates" if opt.calibrate_bates else "Heston"
+            out["num_quotes"] = len(opt.quotes)
         return out
     except Exception as exc:
         return _format_error(exc)
@@ -401,7 +454,9 @@ def price_gbm_option(
             )
 
         client, is_demo = _make_client()
-        blocked = _check_spend_guardrail(opt.estimate_ops_eff(), opt.estimate_cost(), is_demo)
+        blocked = _check_spend_guardrail(
+            opt.estimate_ops_eff(), opt.estimate_cost(), is_demo, simulation_type=opt.simulation_type.value
+        )
         if blocked:
             client.close()
             return blocked
@@ -470,7 +525,9 @@ def price_heston_bates_option(
         )
 
         client, is_demo = _make_client()
-        blocked = _check_spend_guardrail(opt.estimate_ops_eff(), opt.estimate_cost(), is_demo)
+        blocked = _check_spend_guardrail(
+            opt.estimate_ops_eff(), opt.estimate_cost(), is_demo, simulation_type=opt.simulation_type.value
+        )
         if blocked:
             client.close()
             return blocked
@@ -504,13 +561,18 @@ def price_multi_asset_option(
     coupon_rate: float = 0.025,
     ki_barrier: float = 0.60,
     memory_coupon: bool = True,
+    autocall_barriers: Optional[list[float]] = None,
+    coupon_barriers: Optional[list[float]] = None,
+    non_call_periods: int = 0,
+    prior_unpaid_coupons: int = 0,
     greeks_mode: Literal["PriceOnly", "FirstOrderAndDiag", "FullCrossGamma"] = "FirstOrderAndDiag",
     seed: Optional[int] = None,
     label: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Price a correlated multi-asset derivative (d in [2, 20]) via C++20 Cholesky Monte Carlo:
-    Basket (supports negative spread weights), WorstOf, BestOf, or Phoenix Memory Autocallable.
+    Basket (supports negative spread weights), WorstOf, BestOf, or Desk-Grade Phoenix Memory
+    Autocallable (step-down barrier schedules, non-call periods, prior unpaid coupons).
 
     Provide either an explicit symmetric PSD `corr_matrix` OR leave it null to build an
     equicorrelation matrix from `equicorrelation_rho`. Set `greeks_mode='FullCrossGamma'`
@@ -545,13 +607,19 @@ def price_multi_asset_option(
             coupon_rate=coupon_rate,
             ki_barrier=ki_barrier,
             memory_coupon=memory_coupon,
+            autocall_barriers=autocall_barriers,
+            coupon_barriers=coupon_barriers,
+            non_call_periods=non_call_periods,
+            prior_unpaid_coupons=prior_unpaid_coupons,
             greeks_mode=MultiAssetGreeksMode(greeks_mode),
             seed=seed,
             label=label,
         )
 
         client, is_demo = _make_client()
-        blocked = _check_spend_guardrail(opt.estimate_ops_eff(), opt.estimate_cost(), is_demo)
+        blocked = _check_spend_guardrail(
+            opt.estimate_ops_eff(), opt.estimate_cost(), is_demo, simulation_type=opt.simulation_type.value
+        )
         if blocked:
             client.close()
             return blocked
@@ -575,7 +643,7 @@ def price_batch_options(
     """
     try:
         parsed_items = [_parse_payload_dict(item) for item in items]
-        batch_req = BatchSimulationRequest(items=parsed_items, batch_label=batch_label)
+        batch_req = BatchSimulationRequest(items=parsed_items, batch_label=batch_label)  # type: ignore[arg-type]
 
         client, is_demo = _make_client()
         if is_demo:
@@ -584,7 +652,7 @@ def price_batch_options(
                 "ok": False,
                 "error_type": "PermissionDeniedError",
                 "message": "Atomic /batch execution requires a private PROMETHEUS_API_KEY.",
-                "hint": "Claim 5.00 Free Cr (500M OPS_eff) at https://prometheusquantengine.com.",
+                "hint": "Claim 1.00 Free Cr (100M OPS_eff) at https://prometheusquantengine.com.",
             }
 
         blocked = _check_spend_guardrail(batch_req.estimate_ops_eff(), batch_req.estimate_cost(), is_demo)
@@ -605,6 +673,118 @@ def price_batch_options(
 
 
 @mcp.tool()
+def compute_portfolio_risk(
+    positions: list[float],
+    volatilities: list[float],
+    horizon_years: float = 1.0 / 252.0,
+    asset_names: Optional[list[str]] = None,
+    expected_returns: Optional[list[float]] = None,
+    corr_matrix: Optional[list[list[float]]] = None,
+    equicorrelation_rho: float = 0.4,
+    distribution: Literal["Gaussian", "StudentT"] = "StudentT",
+    df: float = 5.0,
+    confidence_levels: Optional[list[float]] = None,
+    n_simulations: int = 100_000,
+    compute_component_risk: bool = True,
+    stress_scenarios: Optional[list[dict[str, Any]]] = None,
+    seed: Optional[int] = None,
+    label: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Compute multi-asset (d in [2, 100]) portfolio VaR and Expected Shortfall (CVaR) with
+    Gaussian (1.0x) or variance-matched Student-t Copula (1.4x), exact additive Euler
+    Component VaR/CVaR (1.25x), and up to 10 Stress Testing scenarios (+0.5x each).
+    Requires a private PROMETHEUS_API_KEY.
+    """
+    try:
+        resolved_corr = (
+            corr_matrix
+            if corr_matrix is not None
+            else build_equicorrelation_matrix(len(positions), equicorrelation_rho, max_assets=100)
+        )
+        stress_objs = [StressScenario.model_validate(s) for s in (stress_scenarios or [])]
+        req = PortfolioRiskRequest(
+            positions=positions,
+            asset_names=asset_names,
+            expected_returns=expected_returns,
+            volatilities=volatilities,
+            corr_matrix=resolved_corr,
+            horizon_years=horizon_years,
+            distribution=RiskDistribution(distribution),
+            df=df,
+            confidence_levels=confidence_levels or [0.95, 0.99],
+            n_simulations=n_simulations,
+            compute_component_risk=compute_component_risk,
+            stress_scenarios=stress_objs,
+            seed=seed,
+            label=label,
+        )
+
+        client, is_demo = _make_client()
+        blocked = _check_spend_guardrail(req.estimate_ops_eff(), req.estimate_cost(), is_demo, "PortfolioRisk")
+        if blocked:
+            client.close()
+            return blocked
+
+        with client:
+            res = client.compute_portfolio_risk(req)
+            return _format_simulation_result(res, client, is_demo)
+    except Exception as exc:
+        return _format_error(exc)
+
+
+@mcp.tool()
+def calibrate_heston_surface(
+    s_0: float,
+    risk_free_rate: float,
+    quotes: list[dict[str, Any]],
+    dividend_yield: float = 0.0,
+    calibrate_bates: bool = False,
+    calibration_target: Literal["VegaWeightedPrice", "Price", "ImpliedVol"] = "VegaWeightedPrice",
+    enforce_feller: bool = False,
+    n_starts: int = 8,
+    max_iter: int = 50,
+    initial_guess: Optional[list[float]] = None,
+    seed: Optional[int] = None,
+    label: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Calibrate Heston (5 params, min 5 quotes) or Bates Jump-Diffusion (8 params, min 8 quotes)
+    to a client-supplied volatility surface using Fang-Oosterlee COS + parallel OpenMP
+    Multi-Start Levenberg-Marquardt. Returns calibrated parameters, IV RMSE in bps, per-quote
+    residuals, and a ready-to-price `heston_option_template`. Requires a private PROMETHEUS_API_KEY.
+    """
+    try:
+        quote_objs = [CalibrationQuote.model_validate(q) for q in quotes]
+        req = HestonCalibrationRequest(
+            s_0=s_0,
+            risk_free_rate=risk_free_rate,
+            dividend_yield=dividend_yield,
+            quotes=quote_objs,
+            calibrate_bates=calibrate_bates,
+            calibration_target=CalibrationTarget(calibration_target),
+            enforce_feller=enforce_feller,
+            n_starts=n_starts,
+            max_iter=max_iter,
+            initial_guess=initial_guess,
+            seed=seed,
+            label=label,
+        )
+
+        client, is_demo = _make_client()
+        blocked = _check_spend_guardrail(req.estimate_ops_eff(), req.estimate_cost(), is_demo, "Calibration")
+        if blocked:
+            client.close()
+            return blocked
+
+        with client:
+            res = client.calibrate_heston(req)
+            return _format_simulation_result(res, client, is_demo)
+    except Exception as exc:
+        return _format_error(exc)
+
+
+@mcp.tool()
 def get_account_balance() -> dict[str, Any]:
     """Fetch the authenticated Prometheus account profile, live credit balance, and tier status."""
     try:
@@ -615,8 +795,10 @@ def get_account_balance() -> dict[str, Any]:
                 "ok": True,
                 "demo_mode": True,
                 "message": (
-                    "Running with public demo key (capped at 1,000,000 OPS_eff per call, "
-                    "no persistence, /batch disabled). Set PROMETHEUS_API_KEY for a private ledger."
+                    f"Running with public demo key (capped at {DEMO_MAX_OPS_EFF:,} OPS_eff per call, "
+                    f"strictly 1D GBM {DEMO_ALLOWED_SIMULATION_TYPES}, no persistence; Barrier, Heston/Bates, "
+                    "MultiAsset, PortfolioRisk, Calibration, and /batch disabled). "
+                    "Set PROMETHEUS_API_KEY for a private ledger (1.00 Free Cr = 100M OPS_eff at https://prometheusquantengine.com)."
                 ),
             }
         with client:
@@ -632,7 +814,7 @@ def get_account_balance() -> dict[str, Any]:
 
 @mcp.tool()
 def get_simulation_result(simulation_id: str) -> dict[str, Any]:
-    """Retrieve a previously persisted simulation record (including Greeks/Cross-Gammas) by UUID."""
+    """Retrieve a previously persisted simulation, risk, or calibration record by UUID."""
     try:
         client, is_demo = _make_client()
         if is_demo:
@@ -651,7 +833,7 @@ def get_simulation_result(simulation_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 def get_recent_simulations(skip: int = 0, limit: int = 10) -> dict[str, Any]:
-    """List recent historical simulations persisted in the authenticated account."""
+    """List recent historical executions persisted in the authenticated account."""
     try:
         client, is_demo = _make_client()
         if is_demo:
@@ -713,7 +895,7 @@ def check_async_task(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prometheus Quant Engine v2.0 MCP Server")
+    parser = argparse.ArgumentParser(description="Prometheus Quant Engine v2.1 MCP Server")
     parser.add_argument(
         "--transport",
         choices=["stdio", "streamable-http"],

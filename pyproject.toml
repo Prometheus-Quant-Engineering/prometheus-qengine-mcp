@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prometheus-qengine-mcp"
-version = "2.0.0"
+version = "2.1.0"
 authors = [
   { name="Prometheus Quant Engineering", email="dev@prometheusquantengine.com" },
 ]
-description = "Official Model Context Protocol (MCP) server for Prometheus Quant Engine v2.0 (C++20/AVX2 Monte Carlo: GBM, Heston/Bates, Multi-Asset Autocallables & /batch)"
+description = "Official Model Context Protocol (MCP) server for Prometheus Quant Engine v2.1 (C++20/AVX2 Monte Carlo: GBM, Heston/Bates, Multi-Asset Autocallables, Portfolio Risk, Heston Calibration & /batch)"
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [
@@ -20,7 +20,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.0.0,<3.0.0",
-    "prometheus-qengine>=2.0.0,<3.0.0",
+    "prometheus-qengine>=2.1.0,<3.0.0",
 ]
 
 
